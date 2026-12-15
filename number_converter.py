@@ -18,6 +18,7 @@ DPS / Shareresearch の一覧ファイルと JP-NET 番号ファイル（`.DNO`,
 - 番号貼り付け: DPS公報番号または JP-NET番号（例: `Y  H01-000001`）を1行に1件ずつ貼り付けて変換できます。
 
 """)
+st.warning("DPS番号はエキスパート検索ではなく、公報番号検索で利用してください（公報番号検索では `B2` で `B1` もヒットします）。")
 
 input_mode = st.segmented_control("入力方法", ["ファイル", "番号貼り付け"], default="ファイル") or "ファイル"
 uploaded = None
@@ -42,14 +43,19 @@ KIND_COLUMNS = ["公報種別", "Kind Code"]
 SHARERESEARCH_PREFIX_PATTERNS = [
     (r"特開平0|特表平0|特公平0|実開平0|実表平0|実公平0|特開昭|特公昭|特表昭|実開昭|実公昭|実表昭", "JP"),
     (r"特開平1|特表平1|実開平1|実表平1|実公平1", "JP1"),
+    # DPSの登録番号（特許・登録実案）は7桁の番号に JP0 を付ける。
+    (r"(?:特許|実登)(?=\d{7}(?!\d))", "JP0"),
     (r"特許|特表|特開|実登", "JP"),
 ]
+
+# 異議決定公報はDPSでの形式が不明なため変換しない。
+UNSUPPORTED_KINDS = {"C", "Z"}
 
 JPNET_TO_DI_SUFFIX_MAP = {
     "T": "A",
     "TU": "U",
     "B": "B2",
-    "B9": "B*",
+    "B9": "B2",
     "U9": "U",
     "Y9": "Y2",
     "Y": "Y2",
@@ -61,7 +67,7 @@ REPUBLICATION_S_LAST = 2021132658
 KOKOKU_SERIAL_LIMIT = 200000
 
 DI_TO_JPNET_KIND_MAP = {
-    "B*": "B",
+    "B*": "B9",
     "U*": "U",
     "B2": "B9",
     "B1": "B9",
@@ -75,15 +81,16 @@ jpnet_line_re = re.compile(r"[A-Z]{1,2}[0-9]?\s+\S.*")
 
 with st.expander("変換規則（概要）", expanded=False):
     st.markdown("""
-    - JP-NET→DPS: `TU→U`, `U9→JP0...U`, `Y9→JP0...Y2`, `Y→JP...Y2`
+    - JP-NET→DPS: `TU→U`, `B9→JP0...B2`, `U9→JP0...U`, `Y9→JP0...Y2`, `Y→JP...Y2`
     - DPS→JP-NET: 7/8桁の `A` は平成/昭和形式にし、連番が `5xxxxx` の場合 `T`（`K1` は `A` として変換）
-    - DPS→JP-NET: `JP0` で始まる登録番号の `B2/B1→B9`, `Y2/Y*→Y9`, `B*/U*→B/U`, 10桁の `A` は年次5桁目が `5` の場合 `T`
+    - DPS→JP-NET: `JP0` で始まる登録番号の `B/B1/B2/B*→B9`, `Y/Y2/Y*→Y9`, `U*→U`, 10桁の `A` は年次5桁目が `5` の場合 `T`
     - DPS→JP-NET: `JP03000001U` 以降の `U/U*` は `U9 3000001`
-    - DPS→JP-NET: 昭和8桁の `B/B1/Y/U`、平成1〜8年（7桁・先頭1〜8、下6桁200000未満。以上は登録番号として `B9/Y9`）の `B/B1/Y`、平成01年の `U` は元号形式（例: `JP63028003B2` → `B S63-028003`、`JP8001038B2` → `B H08-001038`）。昭和64年の `Y/U` は `H01`、`JP64` の8桁 `A` は `A/T H01-...`
+    - DPS→JP-NET: 昭和8桁の `B/B1/Y/U`、平成1〜8年（7桁・先頭1〜8）の `B/B1/Y/U` は元号形式（例: `JP63028003B2` → `B S63-028003`、`JP8001038B2` → `B H08-001038`、`JP8000001U` → `U H08-000001`）。`B/Y` で下6桁200000以上は登録番号として `B9/Y9`。昭和64年の `Y/U/TU` は `H01`、`JP64` の8桁 `A` は `A/T H01-...`
     - JP-NET→DPS: `Y H01-007600`、`U H01-057700`、`A H01-091300`、`T H01-500559` 以下は昭和64年として変換
     - 再公表: `JP2010013455A1` ⇔ `S  WO2010/013455`（1979000329〜2021132658）、それ以降は `SP WO2021/132659`
+    - 異議決定公報（`C` / `Z`）は変換対象外（空欄）
     - DPS→JP-NET: `JP0` で始まる番号は先頭 `0` を削除
-    - Shareresearch: 置換規則で接頭辞を正規化し、`公報種別` をサフィックス化
+    - Shareresearch: 置換規則で接頭辞を正規化し、`公報種別` をサフィックス化（`特許` / `実登` の7桁番号は `JP0`）
     - Shareresearch: WO番号が8桁の場合は `WO20xxxxxxxx` に補正
     """)
 
@@ -286,7 +293,7 @@ def normalize_di_value(value: str) -> str:
 def jpnet_pub_to_di(kind: str, number: str) -> str:
     k = str(kind).strip().upper()
     raw_n = str(number).strip().upper().replace(" ", "")
-    if not raw_n:
+    if not raw_n or k in UNSUPPORTED_KINDS:
         return ""
 
     republication = re.fullmatch(r"WO(\d{4})/?(\d{5,6})", raw_n)
@@ -334,6 +341,9 @@ def di_to_jpnet_pub(di: str) -> str:
         return s
     num, kind = m.group(1), m.group(2)
 
+    if kind[0] in UNSUPPORTED_KINDS:
+        return ""
+
     if kind == "A1" and re.fullmatch(r"\d{10}", num) and int(num) >= REPUBLICATION_FIRST:
         jpnet_kind = "S" if int(num) <= REPUBLICATION_S_LAST else "SP"
         return f"{jpnet_kind:<2} WO{num[:4]}/{num[4:]}"
@@ -341,10 +351,12 @@ def di_to_jpnet_pub(di: str) -> str:
     if kind in {"U", "U*"} and re.fullmatch(r"0\d{7}", num) and int(num) >= 3000001:
         return f"U9 {int(num)}"
 
+    if kind[0] in {"B", "Y"} and re.fullmatch(r"0\d{7}", num):
+        return f"{kind[0]}9 {int(num)}"
+
     if kind in {"B", "B1", "B2", "Y", "Y2", "U"}:
-        # DPS registration numbers start with JP0, so 7-digit B/Y starting 1-8 are Heisei 1-8 kokoku.
-        heisei_years = "1-8" if kind != "U" else "1"
-        era_number = re.fullmatch(rf"([1-5]\d|6[0-4]|[{heisei_years}])(\d{{6}})", num)
+        # DPS registration numbers start with JP0, so 7-digit numbers starting 1-8 are Heisei 1-8.
+        era_number = re.fullmatch(r"([1-5]\d|6[0-4]|[1-8])(\d{6})", num)
         if era_number:
             year, serial = era_number.groups()
             if kind != "U" and len(year) == 1 and int(serial) >= KOKOKU_SERIAL_LIMIT:
@@ -358,7 +370,7 @@ def di_to_jpnet_pub(di: str) -> str:
 
             if len(year) == 1:
                 era, display_year = "H", f"0{year}"
-            elif year == "64" and jpnet_kind in {"Y", "U"}:
+            elif year == "64" and jpnet_kind in {"Y", "U", "TU"}:
                 era, display_year = "H", "01"
             else:
                 era, display_year = "S", year
@@ -468,7 +480,6 @@ def render_conversion_output(
     show_copy_text: bool = False,
 ):
     st.success(success_message)
-
     if show_copy_text:
         if conv_out == "JP-NET":
             copy_column = "JP-NET番号" if conv_in == "DPS" else "元行"
